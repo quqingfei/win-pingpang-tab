@@ -61,6 +61,22 @@ pub fn pick_target(stack: &[isize], fg_root: isize, raised: &[Raised]) -> Option
     })
 }
 
+/// 前台转交目标（纯函数）：前台是被收起的翻出窗口时，沿 cover 链上溯到第一个
+/// 未被收起的窗口（链路根盖层）。前台不在翻出记录中 → None。
+/// 不能直接取前台的直接盖层：同位置下挖的链 T > X1 > X2 中，X2 的直接盖层 X1
+/// 也是被收起窗口，激活 X1 会把它提到 T 之上，收起后的 Z 序与收起前不一致。
+/// 上溯次数以记录数为限（防御性，正常记录不会成环）。
+pub fn handover_target(fg: isize, raised: &[Raised]) -> Option<isize> {
+    let mut cover = raised.iter().find(|r| r.target == fg)?.cover;
+    for _ in 0..raised.len() {
+        match raised.iter().find(|r| r.target == cover) {
+            Some(r) => cover = r.cover,
+            None => break,
+        }
+    }
+    Some(cover)
+}
+
 /// 翻出记录按当前位置拆分（纯函数）：target 出现在当前栈中的记录保留
 /// （同链路逐层下挖，已翻出层保持显示）；不在栈中的记录待收起
 /// （跨位置切换：一次触发 = 收起旧位置翻出窗口 + 翻出新目标）。
@@ -287,6 +303,29 @@ mod tests {
             Some(21),
             "同链路：跳过盖层取更深层"
         );
+    }
+
+    #[test]
+    fn handover_target_rules() {
+        // 乒乓（两层）：前台 = 唯一翻出窗口 → 转交给其盖层
+        let raised = [Raised { target: 11, cover: 10 }];
+        assert_eq!(handover_target(11, &raised), Some(10), "乒乓：转交直接盖层");
+        // 同位置下挖链 10 > 11 > 12：前台 = 最上层翻出窗口 → 越过同为翻出层的 11，转交链路根 10
+        let chain = [
+            Raised { target: 11, cover: 10 },
+            Raised { target: 12, cover: 11 },
+        ];
+        assert_eq!(handover_target(12, &chain), Some(10), "链路：上溯到根盖层");
+        assert_eq!(handover_target(11, &chain), Some(10), "链路中层：同样到根盖层");
+        // 跨位置：链路根之外另有独立翻出窗口，前台是它 → 转交它自己的盖层
+        let mixed = [
+            Raised { target: 11, cover: 10 },
+            Raised { target: 21, cover: 20 },
+        ];
+        assert_eq!(handover_target(21, &mixed), Some(20), "独立记录：转交自身盖层");
+        // 前台不是被收起窗口 → 无需转交
+        assert_eq!(handover_target(99, &chain), None, "前台未被收起");
+        assert_eq!(handover_target(11, &[]), None, "无记录");
     }
 
     #[test]

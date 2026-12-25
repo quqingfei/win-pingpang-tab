@@ -71,14 +71,16 @@ impl SwitchState {
 
         // 3. 跨位置：收起不在当前栈中的旧翻出窗口（一次触发 = 收旧 + 翻新）
         let (keep, to_restore) = stack::split_by_stack(&self.raised, &hit);
+        let to_restore: Vec<Raised> = to_restore.into_iter().copied().collect();
         let mut restored_names = Vec::new();
-        for r in to_restore {
+        for r in &to_restore {
             if restore_below(r.target, r.cover) {
                 restored_names.push(layer_name(proc_cache::root_of(HWND(r.target as _))));
             } else {
                 warn!("收起失败: hwnd=0x{:X}（放回盖层之下）", r.target);
             }
         }
+        hand_over_foreground(&to_restore);
         self.raised = keep.into_iter().copied().collect();
         let restore_note = if restored_names.is_empty() {
             String::new()
@@ -134,6 +136,7 @@ impl SwitchState {
                 warn!("收起失败: hwnd=0x{:X}（放回盖层之下）", r.target);
             }
         }
+        hand_over_foreground(&self.raised);
         info!("已收起: [{}] | pt=({},{})", names.join(", "), pt.x, pt.y);
         self.raised.clear();
     }
@@ -169,12 +172,10 @@ fn is_above(target: HWND, cover: HWND) -> bool {
 }
 
 /// 收起单个窗口：把 target 放回 cover 之下（Z 序），不移动、不改尺寸。
-/// 若 target 是当前前台（收起后会被埋在 cover 之下），把前台转交给 cover——
-/// 否则前台句柄指向被埋窗口，下一轮「跳过前台层」规则会误跳它，
-/// 两个全屏窗口对切时第三按起永久卡死（2026-10-23 实测）。
+/// 只调 Z 序、不碰前台；前台转交由调用方在整批收起后统一处理。
 fn restore_below(target: isize, cover: isize) -> bool {
     unsafe {
-        let ok = SetWindowPos(
+        SetWindowPos(
             HWND(target as _),
             Some(HWND(cover as _)),
             0,
@@ -183,14 +184,18 @@ fn restore_below(target: isize, cover: isize) -> bool {
             0,
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
         )
-        .is_ok();
-        if !ok {
-            return false;
-        }
-        if GetForegroundWindow() == HWND(target as _) {
-            activate(HWND(cover as _));
-        }
-        true
+        .is_ok()
+    }
+}
+
+/// 前台转交：前台若是刚被收起的翻出窗口（收起后被埋在盖层之下），把前台交给
+/// 其链路根盖层（见 stack::handover_target）——否则前台句柄指向被埋窗口，
+/// 下一轮「跳过前台层」规则会误跳它，两个全屏窗口对切时第三按起永久卡死
+/// （2026-10-23 实测）。根盖层此时位于收起点栈顶，激活它不改变已还原的 Z 序。
+fn hand_over_foreground(records: &[Raised]) {
+    let fg = unsafe { GetForegroundWindow() }.0 as isize;
+    if let Some(next) = stack::handover_target(fg, records) {
+        activate(HWND(next as _));
     }
 }
 
