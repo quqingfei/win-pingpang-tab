@@ -77,12 +77,38 @@ pub fn handover_target(fg: isize, raised: &[Raised]) -> Option<isize> {
     Some(cover)
 }
 
+/// 记录是否归本次触发管辖（纯函数）：target 出现在当前栈中，或 target 窗口
+/// 位于鼠标所在屏幕（`on_screen`）。其它屏幕上的翻出窗口不在当前栈中时，
+/// 与本次触发无关——多屏下各屏的翻出/收起互不影响。
+fn is_governed(r: &Raised, stack: &[isize], on_screen: &impl Fn(&Raised) -> bool) -> bool {
+    stack.contains(&r.target) || on_screen(r)
+}
+
+/// 归本次触发管辖的翻出记录（纯函数，保持翻出顺序），见 is_governed。
+pub fn governed<'a>(
+    raised: &'a [Raised],
+    stack: &[isize],
+    on_screen: impl Fn(&Raised) -> bool,
+) -> Vec<&'a Raised> {
+    raised
+        .iter()
+        .filter(|r| is_governed(r, stack, &on_screen))
+        .collect()
+}
+
 /// 翻出记录按当前位置拆分（纯函数）：target 出现在当前栈中的记录保留
-/// （同链路逐层下挖，已翻出层保持显示）；不在栈中的记录待收起
-/// （跨位置切换：一次触发 = 收起旧位置翻出窗口 + 翻出新目标）。
+/// （同链路逐层下挖，已翻出层保持显示）；不在栈中但归本次触发管辖的记录待收起
+/// （跨位置切换：一次触发 = 收起旧位置翻出窗口 + 翻出新目标）；不在栈中且
+/// 窗口在其它屏幕上的记录原样保留（屏幕隔离）。
 /// 返回 (保留, 待收起)，均保持原翻出顺序（收起按翻出顺序还原原 Z 序）。
-pub fn split_by_stack<'a>(raised: &'a [Raised], stack: &[isize]) -> (Vec<&'a Raised>, Vec<&'a Raised>) {
-    raised.iter().partition(|r| stack.contains(&r.target))
+pub fn split_by_stack<'a>(
+    raised: &'a [Raised],
+    stack: &[isize],
+    on_screen: impl Fn(&Raised) -> bool,
+) -> (Vec<&'a Raised>, Vec<&'a Raised>) {
+    raised.iter().partition(|r| {
+        stack.contains(&r.target) || !is_governed(r, stack, &on_screen)
+    })
 }
 
 const SYSTEM_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
@@ -334,20 +360,52 @@ mod tests {
             Raised { target: 11, cover: 10 }, // X1 在栈中 → 保留（同链路下挖）
             Raised { target: 21, cover: 20 }, // Y1 不在栈中 → 待收起（跨位置）
         ];
-        let (keep, restore) = split_by_stack(&raised, &[11, 10]);
+        let (keep, restore) = split_by_stack(&raised, &[11, 10], |_| true);
         assert_eq!(keep.len(), 1, "栈中保留 1 条");
         assert_eq!(keep[0].target, 11);
         assert_eq!(restore.len(), 1, "栈外收起 1 条");
         assert_eq!(restore[0].target, 21);
 
         // 当前栈与所有翻出窗口无关 → 全部收起（无目标收起分支）
-        let (keep2, restore2) = split_by_stack(&raised, &[30, 31]);
+        let (keep2, restore2) = split_by_stack(&raised, &[30, 31], |_| true);
         assert!(keep2.is_empty());
         assert_eq!(restore2.len(), 2);
 
         // 顺序保持：收起按翻出顺序
-        let (_, restore3) = split_by_stack(&raised, &[31, 30]);
+        let (_, restore3) = split_by_stack(&raised, &[31, 30], |_| true);
         assert_eq!(restore3[0].target, 11);
         assert_eq!(restore3[1].target, 21);
+    }
+
+    #[test]
+    fn screen_isolation() {
+        // X(11) 在鼠标所在屏幕，Y(21) 在另一屏幕
+        let raised = [
+            Raised { target: 11, cover: 10 },
+            Raised { target: 21, cover: 20 },
+        ];
+        let on_screen = |r: &Raised| r.target == 11;
+
+        // 本屏触发且栈与两条记录都无关：只收起本屏的 X，另一屏的 Y 不受影响
+        let (keep, restore) = split_by_stack(&raised, &[30, 31], on_screen);
+        assert_eq!(restore.len(), 1, "只收起本屏记录");
+        assert_eq!(restore[0].target, 11);
+        assert_eq!(keep.len(), 1, "另一屏记录保留");
+        assert_eq!(keep[0].target, 21);
+
+        // 无目标收起分支同样只管本屏
+        let g = governed(&raised, &[30, 31], on_screen);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].target, 11);
+
+        // 另一屏的窗口出现在当前栈中（窗口跨屏、鼠标正指着他）→ 仍归本次触发管辖
+        let g2 = governed(&raised, &[21, 30], on_screen);
+        assert_eq!(g2.len(), 2);
+        // 同一次触发里：本屏的 X 不在栈中 → 收起；跨屏的 Y 在栈中 → 保留
+        let (keep3, restore3) = split_by_stack(&raised, &[21, 30], on_screen);
+        assert_eq!(restore3.len(), 1);
+        assert_eq!(restore3[0].target, 11);
+        assert_eq!(keep3.len(), 1);
+        assert_eq!(keep3[0].target, 21);
     }
 }

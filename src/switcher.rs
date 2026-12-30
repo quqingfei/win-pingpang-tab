@@ -1,11 +1,15 @@
 //! 工作线程（技术设计 §1.1/§3/§4.1）：接收激活请求，构建窗口栈，选目标并激活。
-//! 维护「翻出状态」：同位置逐层下挖；无目标时收起全部；
+//! 维护「翻出状态」：同位置逐层下挖；无目标时收起本屏全部翻出窗口；
 //! 跨位置一次触发 = 收起旧位置翻出窗口 + 翻出新目标。
+//! 屏幕隔离：只管鼠标所在屏幕（及当前栈中）的翻出窗口，各屏翻出状态互不影响。
 
 use std::sync::mpsc::Receiver;
 
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     keybd_event, KEYBD_EVENT_FLAGS, VK_MENU, KEYEVENTF_KEYUP,
@@ -46,12 +50,19 @@ impl SwitchState {
         let hit = stack::build_stack(req.pt);
         debug!("pt=({}, {}) 窗口栈(顶→底): {:?}", req.pt.x, req.pt.y, hit);
 
+        // 屏幕隔离：本次触发只管鼠标所在屏幕上的翻出窗口，其它屏幕的翻出状态不受影响
+        let monitor = unsafe { MonitorFromPoint(req.pt, MONITOR_DEFAULTTONEAREST) };
+        let on_screen = |r: &Raised| unsafe {
+            MonitorFromWindow(HWND(r.target as _), MONITOR_DEFAULTTONEAREST) == monitor
+        };
+
         // 1. 剪枝：清理已销毁/最小化/被用户手动盖回的翻出记录
         self.prune();
 
         // 2. 选目标（§3：跳过前台、已翻出层、同链路盖层）
         let Some(target_raw) = stack::pick_target(&hit, fg_root.0 as isize, &self.raised) else {
-            if self.raised.is_empty() {
+            let governed = stack::governed(&self.raised, &hit, &on_screen);
+            if governed.is_empty() {
                 info!(
                     "未切换: pt=({},{}) | 前台={} | 顶下无其他可翻窗口 | 栈(顶→底)=[{}]",
                     req.pt.x,
@@ -60,8 +71,9 @@ impl SwitchState {
                     layer_names(&hit)
                 );
             } else {
-                // 无可翻目标但有翻出窗口 → 全部收起（显示/隐藏乒乓）
-                self.restore_all(req.pt);
+                // 无可翻目标但有本屏翻出窗口 → 收起（显示/隐藏乒乓）
+                let records = governed.into_iter().copied().collect();
+                self.restore_all(records, req.pt);
             }
             return;
         };
@@ -69,8 +81,8 @@ impl SwitchState {
         let target_name = layer_name(target);
         let fg_name = layer_name(fg_root);
 
-        // 3. 跨位置：收起不在当前栈中的旧翻出窗口（一次触发 = 收旧 + 翻新）
-        let (keep, to_restore) = stack::split_by_stack(&self.raised, &hit);
+        // 3. 跨位置：收起不在当前栈中、且属于本屏的旧翻出窗口（一次触发 = 收旧 + 翻新）
+        let (keep, to_restore) = stack::split_by_stack(&self.raised, &hit, &on_screen);
         let to_restore: Vec<Raised> = to_restore.into_iter().copied().collect();
         let mut restored_names = Vec::new();
         for r in &to_restore {
@@ -124,21 +136,22 @@ impl SwitchState {
         }
     }
 
-    /// 收起全部翻出窗口：按翻出顺序放回各自盖层之下（还原原 Z 序）。
-    fn restore_all(&mut self, pt: POINT) {
-        let names: Vec<String> = self
-            .raised
+    /// 收起给定翻出窗口（仅本次触发管辖的记录）：按翻出顺序放回各自盖层之下
+    /// （还原原 Z 序）；不在其中的记录（其它屏幕的翻出状态）原样保留。
+    fn restore_all(&mut self, records: Vec<Raised>, pt: POINT) {
+        let names: Vec<String> = records
             .iter()
             .map(|r| layer_name(proc_cache::root_of(HWND(r.target as _))))
             .collect();
-        for r in &self.raised {
+        for r in &records {
             if !restore_below(r.target, r.cover) {
                 warn!("收起失败: hwnd=0x{:X}（放回盖层之下）", r.target);
             }
         }
-        hand_over_foreground(&self.raised);
+        hand_over_foreground(&records);
         info!("已收起: [{}] | pt=({},{})", names.join(", "), pt.x, pt.y);
-        self.raised.clear();
+        self.raised
+            .retain(|r| !records.iter().any(|g| g.target == r.target));
     }
 }
 
